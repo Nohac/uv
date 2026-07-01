@@ -131,6 +131,10 @@ pub(crate) async fn run(
         .into());
     }
 
+    let server_cache = &cache;
+    let client_cache = &cache;
+    let mut base_cache_layout = None;
+
     // These cases seem quite complex because (in theory) they should change the "current package".
     // Let's ban them entirely for now.
     let mut requirements_from_stdin: bool = false;
@@ -213,7 +217,7 @@ pub(crate) async fn run(
                 no_sync,
                 no_config,
                 active.map_or(Some(false), Some),
-                &cache,
+                client_cache,
                 DryRun::Disabled,
                 printer,
             )
@@ -250,7 +254,7 @@ pub(crate) async fn run(
                         Box::new(SummaryResolveLogger)
                     },
                     &concurrency,
-                    &cache,
+                    client_cache,
                     workspace_cache,
                     printer,
                     preview,
@@ -298,7 +302,7 @@ pub(crate) async fn run(
                 },
                 installer_metadata,
                 &concurrency,
-                &cache,
+                server_cache,
                 workspace_cache,
                 DryRun::Disabled,
                 printer,
@@ -383,7 +387,7 @@ pub(crate) async fn run(
                     no_sync,
                     no_config,
                     active.map_or(Some(false), Some),
-                    &cache,
+                    client_cache,
                     DryRun::Disabled,
                     printer,
                 )
@@ -438,7 +442,7 @@ pub(crate) async fn run(
                     },
                     installer_metadata,
                     &concurrency,
-                    &cache,
+                    client_cache,
                     workspace_cache,
                     DryRun::Disabled,
                     printer,
@@ -469,13 +473,13 @@ pub(crate) async fn run(
                     no_sync,
                     no_config,
                     active.map_or(Some(false), Some),
-                    &cache,
+                    client_cache,
                     printer,
                 )
                 .await?
                 .into_interpreter();
 
-                temp_dir = cache.venv_dir()?;
+                temp_dir = client_cache.venv_dir()?;
                 let environment = uv_virtualenv::create_venv(
                     temp_dir.path(),
                     interpreter,
@@ -540,7 +544,7 @@ pub(crate) async fn run(
             let project = VirtualProject::discover_with_package(
                 project_dir,
                 &DiscoveryOptions::default(),
-                &cache,
+                client_cache,
                 workspace_cache,
                 package.clone(),
             )
@@ -550,7 +554,7 @@ pub(crate) async fn run(
             match VirtualProject::discover(
                 project_dir,
                 &DiscoveryOptions::default(),
-                &cache,
+                client_cache,
                 workspace_cache,
             )
             .await
@@ -663,7 +667,7 @@ pub(crate) async fn run(
                     python_preference,
                     python_downloads,
                     &client_builder,
-                    &cache,
+                    client_cache,
                     Some(&download_reporter),
                     install_mirrors.python_install_mirror.as_deref(),
                     install_mirrors.pypy_install_mirror.as_deref(),
@@ -683,7 +687,7 @@ pub(crate) async fn run(
                 }
 
                 // Create a virtual environment
-                temp_dir = cache.venv_dir()?;
+                temp_dir = client_cache.venv_dir()?;
                 uv_virtualenv::create_venv(
                     temp_dir.path(),
                     interpreter,
@@ -697,6 +701,25 @@ pub(crate) async fn run(
                     false,
                 )?
             } else {
+                let project_venv = project.workspace().venv(active);
+                let existing_project_cache_layout = if project_venv.join("pyvenv.cfg").is_file() {
+                    let client_cache_dir =
+                        crate::remote_cache::venv_client_cache_dir(&project_venv);
+                    Some(
+                        crate::remote_cache::SyncCacheLayout::from_server_cache(
+                            &cache,
+                            &client_cache_dir,
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
+                let project_environment_cache = existing_project_cache_layout.as_ref().map_or(
+                    client_cache,
+                    crate::remote_cache::SyncCacheLayout::client_cache,
+                );
+
                 // If we're not isolating the environment, reuse the base environment for the
                 // project.
                 ProjectEnvironment::get_or_init(
@@ -710,13 +733,20 @@ pub(crate) async fn run(
                     no_sync,
                     no_config,
                     active,
-                    &cache,
+                    project_environment_cache,
                     DryRun::Disabled,
                     printer,
                 )
                 .await?
                 .into_environment()?
             };
+
+            let client_cache_dir = crate::remote_cache::venv_client_cache_dir(venv.root());
+            let project_cache_layout =
+                crate::remote_cache::SyncCacheLayout::from_server_cache(&cache, &client_cache_dir)
+                    .await?;
+            let server_cache = project_cache_layout.server_cache();
+            let client_cache = project_cache_layout.client_cache();
 
             if no_sync {
                 debug!("Skipping environment synchronization due to `--no-sync`");
@@ -763,7 +793,7 @@ pub(crate) async fn run(
                             Box::new(SummaryResolveLogger)
                         },
                         &concurrency,
-                        &cache,
+                        client_cache,
                         workspace_cache,
                         printer,
                         preview,
@@ -852,7 +882,7 @@ pub(crate) async fn run(
                     },
                     installer_metadata,
                     &concurrency,
-                    &cache,
+                    server_cache,
                     workspace_cache,
                     DryRun::Disabled,
                     printer,
@@ -878,7 +908,9 @@ pub(crate) async fn run(
                 ));
             }
 
-            venv.into_interpreter()
+            let interpreter = venv.into_interpreter();
+            base_cache_layout = Some(project_cache_layout);
+            interpreter
         } else {
             debug!("No project found; searching for Python interpreter");
 
@@ -903,7 +935,7 @@ pub(crate) async fn run(
                     python_preference,
                     python_downloads,
                     &client_builder,
-                    &cache,
+                    client_cache,
                     Some(&download_reporter),
                     install_mirrors.python_install_mirror.as_deref(),
                     install_mirrors.pypy_install_mirror.as_deref(),
@@ -918,7 +950,7 @@ pub(crate) async fn run(
                 debug!("Creating isolated virtual environment");
 
                 // If we're isolating the environment, use an ephemeral virtual environment.
-                temp_dir = cache.venv_dir()?;
+                temp_dir = client_cache.venv_dir()?;
                 let venv = uv_virtualenv::create_venv(
                     temp_dir.path(),
                     interpreter,
@@ -937,6 +969,11 @@ pub(crate) async fn run(
             }
         }
     };
+
+    let client_cache = base_cache_layout.as_ref().map_or(
+        client_cache,
+        crate::remote_cache::SyncCacheLayout::client_cache,
+    );
 
     debug!(
         "Using Python {} interpreter at: {}",
@@ -1007,7 +1044,7 @@ pub(crate) async fn run(
                 },
                 installer_metadata,
                 &concurrency,
-                &cache,
+                client_cache,
                 workspace_cache,
                 printer,
                 preview,
@@ -1036,7 +1073,7 @@ pub(crate) async fn run(
     // poison the cache.
     let ephemeral_dir = requirements_env
         .as_ref()
-        .map(|_| cache.venv_dir())
+        .map(|_| client_cache.venv_dir())
         .transpose()?;
 
     let ephemeral_env = ephemeral_dir

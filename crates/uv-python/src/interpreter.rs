@@ -958,8 +958,8 @@ struct InterpreterInfo {
 
 impl InterpreterInfo {
     /// Return the resolved [`InterpreterInfo`] for the given Python executable.
-    fn query(interpreter: &Path, cache: &Cache) -> Result<Self, Error> {
-        let tempdir = tempfile::tempdir_in(cache.root())?;
+    fn query(interpreter: &Path, _cache: &Cache) -> Result<Self, Error> {
+        let tempdir = tempfile::tempdir()?;
         Self::setup_python_query_files(tempdir.path())?;
 
         // Sanitize the path by (1) running under isolated mode (`-I`) to ignore any site packages
@@ -1216,14 +1216,18 @@ impl InterpreterInfo {
         // If `executable` is a pyenv shim, a bash script that redirects to the activated
         // python executable at another path, we're not allowed to cache the interpreter info.
         if is_same_file(executable, &info.sys_executable).unwrap_or(false) {
-            fs::create_dir_all(cache_entry.dir())?;
-            write_atomic_sync(
-                cache_entry.path(),
-                rmp_serde::to_vec(&CachedByTimestamp {
-                    timestamp: modified,
-                    data: info.clone(),
-                })?,
-            )?;
+            let data = rmp_serde::to_vec(&CachedByTimestamp {
+                timestamp: modified,
+                data: info.clone(),
+            })?;
+            if let Err(err) = fs::create_dir_all(cache_entry.dir())
+                .and_then(|()| write_atomic_sync(cache_entry.path(), &data))
+            {
+                debug!(
+                    "Failed to cache interpreter info at `{}`: {err}",
+                    cache_entry.path().user_display()
+                );
+            }
         }
 
         Ok(info)

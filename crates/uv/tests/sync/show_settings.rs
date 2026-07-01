@@ -16,6 +16,7 @@ fn add_shared_args(mut command: Command) -> Command {
         .env(EnvVars::UV_CONCURRENT_BUILDS, "16")
         .env(EnvVars::UV_CONCURRENT_INSTALLS, "8")
         .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .env_remove(EnvVars::UV_REMOTE_CACHE_SERVER)
         .env_remove(EnvVars::UV_PYTHON_DOWNLOADS);
 
     if cfg!(unix) {
@@ -23,6 +24,46 @@ fn add_shared_args(mut command: Command) -> Command {
         command.env(EnvVars::LC_ALL, "C");
     }
     command
+}
+
+/// `UV_REMOTE_CACHE_SERVER` should force project installs to use symlinks, even if the normal
+/// link mode would be read from elsewhere.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn remote_cache_server_forces_project_sync_symlink_link_mode() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc::indoc! {r#"
+        [project]
+        name = "foo"
+        version = "0.0.0"
+        requires-python = ">=3.12"
+        dependencies = []
+    "#})?;
+
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.sync()).arg("--show-settings")
+    );
+
+    diff_uv_snapshot!(
+        context.filters(),
+        &baseline,
+        add_shared_args(context.sync())
+            .arg("--show-settings")
+            .env(EnvVars::UV_REMOTE_CACHE_SERVER, "http://localhost:38479"),
+        @"
+    ...
+             link_mode: Symlink,
+    ...
+    "
+    );
+
+    Ok(())
 }
 
 #[test]

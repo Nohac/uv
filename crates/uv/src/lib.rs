@@ -64,6 +64,7 @@ pub(crate) mod commands;
 mod install_source;
 mod logging;
 pub(crate) mod printer;
+mod remote_cache;
 pub(crate) mod settings;
 
 /// uv was installed through an external package manager and cannot update itself.
@@ -1242,6 +1243,22 @@ async fn run(cli: Cli) -> Result<ExitStatus> {
             commands::cache_clean(&args.package, args.force, cache, printer).await
         }
         Commands::Cache(CacheNamespace {
+            command: CacheCommand::RemoteCoordinator(args),
+        }) => {
+            show_settings!(args);
+            remote_cache::remote_coordinator(
+                args,
+                cache,
+                client_builder
+                    .subcommand(vec!["cache".to_owned(), "remote-coordinator".to_owned()]),
+                globals.concurrency,
+                globals.python_preference,
+                printer,
+                globals.preview,
+            )
+            .await
+        }
+        Commands::Cache(CacheNamespace {
             command: CacheCommand::Prune(args),
         }) => {
             show_settings!(args);
@@ -2241,7 +2258,8 @@ async fn run_project(
         }
         ProjectCommand::Run(args) => {
             // Resolve the settings from the command-line arguments and workspace configuration.
-            let args = settings::RunSettings::resolve(args, filesystem, environment);
+            let mut args = settings::RunSettings::resolve(args, filesystem, environment);
+            remote_cache::enforce_link_mode(&mut args.settings);
             show_settings!(args);
 
             // Check for conflicts between offline and refresh.
@@ -2250,11 +2268,13 @@ async fn run_project(
                 .check_refresh_conflict(&args.refresh);
 
             // Initialize the cache.
-            let cache = cache.init().await?.with_refresh(
+            let cache = remote_cache::init_client_cache(cache).await?.with_refresh(
                 args.refresh
                     .combine(Refresh::from(args.settings.reinstall.clone()))
                     .combine(Refresh::from(args.settings.resolver.upgrade.clone())),
             );
+
+            remote_cache::refresh_project(project_dir).await?;
 
             let mut requirements = Vec::with_capacity(
                 args.with.len() + args.with_editable.len() + args.with_requirements.len(),
@@ -2312,7 +2332,8 @@ async fn run_project(
         }
         ProjectCommand::Sync(args) => {
             // Resolve the settings from the command-line arguments and workspace configuration.
-            let args = settings::SyncSettings::resolve(args, filesystem, environment);
+            let mut args = settings::SyncSettings::resolve(args, filesystem, environment);
+            remote_cache::enforce_link_mode(&mut args.settings);
             show_settings!(args);
 
             // Check for conflicts between offline and refresh.
@@ -2321,7 +2342,7 @@ async fn run_project(
                 .check_refresh_conflict(&args.refresh);
 
             // Initialize the cache.
-            let cache = cache.init().await?.with_refresh(
+            let cache = remote_cache::init_client_cache(cache).await?.with_refresh(
                 args.refresh
                     .combine(Refresh::from(args.settings.reinstall.clone()))
                     .combine(Refresh::from(args.settings.resolver.upgrade.clone())),

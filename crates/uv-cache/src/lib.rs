@@ -50,53 +50,88 @@ pub enum Error {
 
 /// A [`CacheEntry`] which may or may not exist yet.
 #[derive(Debug, Clone)]
-pub struct CacheEntry(PathBuf);
+pub struct CacheEntry {
+    path: PathBuf,
+    lock_path: PathBuf,
+}
 
 impl CacheEntry {
     /// Create a new [`CacheEntry`] from a directory and a file name.
     pub fn new(dir: impl Into<PathBuf>, file: impl AsRef<Path>) -> Self {
-        Self(dir.into().join(file))
+        let path = dir.into().join(file);
+        Self {
+            lock_path: path.clone(),
+            path,
+        }
+    }
+
+    /// Create a new [`CacheEntry`] from a directory, lock directory, and file name.
+    pub fn with_lock_dir(
+        dir: impl Into<PathBuf>,
+        lock_dir: impl Into<PathBuf>,
+        file: impl AsRef<Path>,
+    ) -> Self {
+        Self {
+            path: dir.into().join(file.as_ref()),
+            lock_path: lock_dir.into().join(file),
+        }
     }
 
     /// Create a new [`CacheEntry`] from a path.
     pub fn from_path(path: impl Into<PathBuf>) -> Self {
-        Self(path.into())
+        let path = path.into();
+        Self {
+            lock_path: path.clone(),
+            path,
+        }
     }
 
     /// Return the cache entry's parent directory.
     pub fn shard(&self) -> CacheShard {
-        CacheShard(self.dir().to_path_buf())
+        CacheShard {
+            path: self.dir().to_path_buf(),
+            lock_path: self.lock_dir().to_path_buf(),
+        }
     }
 
     /// Convert the [`CacheEntry`] into a [`PathBuf`].
     #[inline]
     pub fn into_path_buf(self) -> PathBuf {
-        self.0
+        self.path
     }
 
     /// Return the path to the [`CacheEntry`].
     #[inline]
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 
     /// Return the cache entry's parent directory.
     #[inline]
     pub fn dir(&self) -> &Path {
-        self.0.parent().expect("Cache entry has no parent")
+        self.path.parent().expect("Cache entry has no parent")
+    }
+
+    /// Return the cache entry lock's parent directory.
+    #[inline]
+    fn lock_dir(&self) -> &Path {
+        self.lock_path.parent().expect("Cache entry has no parent")
     }
 
     /// Create a new [`CacheEntry`] with the given file name.
     #[must_use]
     pub fn with_file(&self, file: impl AsRef<Path>) -> Self {
-        Self(self.dir().join(file))
+        Self {
+            path: self.dir().join(file.as_ref()),
+            lock_path: self.lock_dir().join(file),
+        }
     }
 
     /// Acquire the [`CacheEntry`] as an exclusive lock.
     pub async fn lock(&self) -> Result<LockedFile, Error> {
-        fs_err::create_dir_all(self.dir())?;
+        fs_err::create_dir_all(self.lock_dir())?;
         Ok(LockedFile::acquire(
-            self.path(),
+            &self.lock_path,
             LockedFileMode::Exclusive,
             self.path().display(),
         )
@@ -106,31 +141,37 @@ impl CacheEntry {
 
 impl AsRef<Path> for CacheEntry {
     fn as_ref(&self) -> &Path {
-        &self.0
+        &self.path
     }
 }
 
 /// A subdirectory within the cache.
 #[derive(Debug, Clone)]
-pub struct CacheShard(PathBuf);
+pub struct CacheShard {
+    path: PathBuf,
+    lock_path: PathBuf,
+}
 
 impl CacheShard {
     /// Return a [`CacheEntry`] within this shard.
     pub fn entry(&self, file: impl AsRef<Path>) -> CacheEntry {
-        CacheEntry::new(&self.0, file)
+        CacheEntry::with_lock_dir(&self.path, &self.lock_path, file)
     }
 
     /// Return a [`CacheShard`] within this shard.
     #[must_use]
     pub fn shard(&self, dir: impl AsRef<Path>) -> Self {
-        Self(self.0.join(dir.as_ref()))
+        Self {
+            path: self.path.join(dir.as_ref()),
+            lock_path: self.lock_path.join(dir.as_ref()),
+        }
     }
 
     /// Acquire the cache entry as an exclusive lock.
     pub async fn lock(&self) -> Result<LockedFile, Error> {
-        fs_err::create_dir_all(self.as_ref())?;
+        fs_err::create_dir_all(&self.lock_path)?;
         Ok(LockedFile::acquire(
-            self.join(".lock"),
+            self.lock_path.join(".lock"),
             LockedFileMode::Exclusive,
             self.display(),
         )
@@ -139,13 +180,13 @@ impl CacheShard {
 
     /// Return the [`CacheShard`] as a [`PathBuf`].
     pub fn into_path_buf(self) -> PathBuf {
-        self.0
+        self.path
     }
 }
 
 impl AsRef<Path> for CacheShard {
     fn as_ref(&self) -> &Path {
-        &self.0
+        &self.path
     }
 }
 
@@ -153,7 +194,7 @@ impl Deref for CacheShard {
     type Target = Path;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.path
     }
 }
 
@@ -171,6 +212,8 @@ pub struct Cache {
     /// Included to ensure that the temporary directory exists for the length of the operation, but
     /// is dropped at the end as appropriate.
     temp_dir: Option<Arc<tempfile::TempDir>>,
+    /// An alternate directory for cache lock files.
+    lock_root: Option<PathBuf>,
     /// Ensure that `uv cache` operations don't remove items from the cache that are used by another
     /// uv process.
     lock_file: Option<Arc<LockedFile>>,
@@ -183,6 +226,7 @@ impl Cache {
             root: root.into(),
             refresh: Refresh::None(Timestamp::now()),
             temp_dir: None,
+            lock_root: None,
             lock_file: None,
         }
     }
@@ -194,6 +238,7 @@ impl Cache {
             root: temp_dir.path().to_path_buf(),
             refresh: Refresh::None(Timestamp::now()),
             temp_dir: Some(Arc::new(temp_dir)),
+            lock_root: None,
             lock_file: None,
         })
     }
@@ -204,12 +249,31 @@ impl Cache {
         Self { refresh, ..self }
     }
 
+    /// Set an alternate root for cache lock files.
+    #[must_use]
+    pub fn with_lock_root(self, lock_root: impl Into<PathBuf>) -> Self {
+        Self {
+            lock_root: Some(lock_root.into()),
+            ..self
+        }
+    }
+
+    fn root_lock_path(root: &Path, lock_root: Option<&Path>) -> io::Result<PathBuf> {
+        if let Some(lock_root) = lock_root {
+            fs_err::create_dir_all(lock_root)?;
+            Ok(lock_root.join(".lock"))
+        } else {
+            Ok(root.join(".lock"))
+        }
+    }
+
     /// Acquire a lock that allows removing entries from the cache.
     pub async fn with_exclusive_lock(self) -> Result<Self, LockedFileError> {
         let Self {
             root,
             refresh,
             temp_dir,
+            lock_root,
             lock_file,
         } = self;
 
@@ -221,8 +285,9 @@ impl Cache {
                 ),
             );
         }
+        let lock_path = Self::root_lock_path(&root, lock_root.as_deref())?;
         let lock_file = LockedFile::acquire(
-            root.join(".lock"),
+            lock_path,
             LockedFileMode::Exclusive,
             root.simplified_display(),
         )
@@ -232,6 +297,7 @@ impl Cache {
             root,
             refresh,
             temp_dir,
+            lock_root,
             lock_file: Some(Arc::new(lock_file)),
         })
     }
@@ -244,11 +310,22 @@ impl Cache {
             root,
             refresh,
             temp_dir,
+            lock_root,
             lock_file,
         } = self;
 
+        let Ok(lock_path) = Self::root_lock_path(&root, lock_root.as_deref()) else {
+            return Err(Self {
+                root,
+                refresh,
+                temp_dir,
+                lock_root,
+                lock_file,
+            });
+        };
+
         match LockedFile::acquire_no_wait(
-            root.join(".lock"),
+            lock_path,
             LockedFileMode::Exclusive,
             root.simplified_display(),
         ) {
@@ -256,12 +333,14 @@ impl Cache {
                 root,
                 refresh,
                 temp_dir,
+                lock_root,
                 lock_file: Some(Arc::new(lock_file)),
             }),
             None => Err(Self {
                 root,
                 refresh,
                 temp_dir,
+                lock_root,
                 lock_file,
             }),
         }
@@ -277,9 +356,20 @@ impl Cache {
         self.root.join(cache_bucket.to_str())
     }
 
+    /// The lock folder for a specific cache bucket.
+    fn lock_bucket(&self, cache_bucket: CacheBucket) -> PathBuf {
+        self.lock_root
+            .as_ref()
+            .unwrap_or(&self.root)
+            .join(cache_bucket.to_str())
+    }
+
     /// Compute an entry in the cache.
     pub fn shard(&self, cache_bucket: CacheBucket, dir: impl AsRef<Path>) -> CacheShard {
-        CacheShard(self.bucket(cache_bucket).join(dir.as_ref()))
+        CacheShard {
+            path: self.bucket(cache_bucket).join(dir.as_ref()),
+            lock_path: self.lock_bucket(cache_bucket).join(dir.as_ref()),
+        }
     }
 
     /// Compute an entry in the cache.
@@ -289,7 +379,11 @@ impl Cache {
         dir: impl AsRef<Path>,
         file: impl AsRef<Path>,
     ) -> CacheEntry {
-        CacheEntry::new(self.bucket(cache_bucket).join(dir), file)
+        CacheEntry::with_lock_dir(
+            self.bucket(cache_bucket).join(dir.as_ref()),
+            self.lock_bucket(cache_bucket).join(dir.as_ref()),
+            file,
+        )
     }
 
     /// Return the path to an archive in the cache.
@@ -468,31 +562,57 @@ impl Cache {
         Self::create_base_files(root).map_err(|err| Error::Init(root.clone(), err))?;
 
         // Block cache removal operations from interfering.
-        let lock_file = match LockedFile::acquire(
-            root.join(".lock"),
-            LockedFileMode::Shared,
-            root.simplified_display(),
-        )
-        .await
-        {
-            Ok(lock_file) => Some(Arc::new(lock_file)),
-            Err(err)
-                if err
-                    .as_io_error()
-                    .is_some_and(|err| err.kind() == io::ErrorKind::Unsupported) =>
+        let lock_path = Self::root_lock_path(root, self.lock_root.as_deref())?;
+        let lock_file =
+            match LockedFile::acquire(lock_path, LockedFileMode::Shared, root.simplified_display())
+                .await
             {
-                warn!(
-                    "Shared locking is not supported by the current platform or filesystem, \
+                Ok(lock_file) => Some(Arc::new(lock_file)),
+                Err(err)
+                    if err
+                        .as_io_error()
+                        .is_some_and(|err| err.kind() == io::ErrorKind::Unsupported) =>
+                {
+                    warn!(
+                        "Shared locking is not supported by the current platform or filesystem, \
                         reduced parallel process safety with `uv cache clean` and `uv cache prune`."
-                );
-                None
-            }
-            Err(err) => return Err(err.into()),
-        };
+                    );
+                    None
+                }
+                Err(err) => return Err(err.into()),
+            };
 
         Ok(Self {
             root: std::path::absolute(root).map_err(Error::Absolute)?,
             lock_file,
+            ..self
+        })
+    }
+
+    /// Initialize the [`Cache`] for read-only access.
+    ///
+    /// This skips both cache scaffold creation and advisory locking. It is intended for cache
+    /// views that are externally coordinated and mounted read-only.
+    pub fn init_read_only(self) -> Result<Self, Error> {
+        let root = &self.root;
+
+        match fs_err::metadata(root) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(Error::Init(
+                    root.clone(),
+                    io::Error::new(
+                        io::ErrorKind::NotADirectory,
+                        "cache path is not a directory",
+                    ),
+                ));
+            }
+            Err(err) => return Err(Error::Init(root.clone(), err)),
+        }
+
+        Ok(Self {
+            root: std::path::absolute(root).map_err(Error::Absolute)?,
+            lock_file: None,
             ..self
         })
     }
@@ -504,8 +624,9 @@ impl Cache {
         Self::create_base_files(root).map_err(|err| Error::Init(root.clone(), err))?;
 
         // Block cache removal operations from interfering.
+        let lock_path = Self::root_lock_path(root, self.lock_root.as_deref())?;
         let Some(lock_file) = LockedFile::acquire_no_wait(
-            root.join(".lock"),
+            lock_path,
             LockedFileMode::Shared,
             root.simplified_display(),
         ) else {
@@ -523,13 +644,16 @@ impl Cache {
         // Remove everything but `.lock`, Windows does not allow removal of a locked file
         let mut removal = Remover::new(reporter).rm_rf(&self.root, true)?;
         let Self {
-            root, lock_file, ..
+            root,
+            lock_root,
+            lock_file,
+            ..
         } = self;
 
         // Remove the `.lock` file, unlocking it first
         if let Some(lock) = lock_file {
             drop(lock);
-            fs_err::remove_file(root.join(".lock"))?;
+            fs_err::remove_file(Self::root_lock_path(&root, lock_root.as_deref())?)?;
         }
         removal.num_files += 1;
 
@@ -1456,6 +1580,58 @@ mod tests {
         assert!(Link::from_str("archive/foo").is_err());
         assert!(Link::from_str("v1/foo").is_err());
         assert!(Link::from_str("archive-v0/").is_err());
+    }
+
+    #[test]
+    fn init_read_only_does_not_create_lock_or_scaffold() {
+        use super::{Cache, CacheBucket};
+
+        let cache_root = tempfile::tempdir().unwrap();
+        let cache = Cache::from_path(cache_root.path())
+            .init_read_only()
+            .unwrap();
+
+        assert_eq!(
+            cache.root(),
+            std::path::absolute(cache_root.path()).unwrap().as_path()
+        );
+        assert!(!cache_root.path().join(".lock").exists());
+        assert!(!cache_root.path().join(".gitignore").exists());
+        assert!(
+            !cache_root
+                .path()
+                .join(CacheBucket::SourceDistributions.to_str())
+                .exists()
+        );
+    }
+
+    #[test]
+    fn cache_shard_lock_uses_lock_root() {
+        use super::{Cache, CacheBucket};
+
+        let cache_root = tempfile::tempdir().unwrap();
+        let lock_root = tempfile::tempdir().unwrap();
+        let cache = Cache::from_path(cache_root.path())
+            .with_lock_root(lock_root.path())
+            .init_read_only()
+            .unwrap();
+
+        let shard = cache.shard(CacheBucket::SourceDistributions, "editable/example");
+
+        assert_eq!(
+            shard.as_ref(),
+            cache_root
+                .path()
+                .join(CacheBucket::SourceDistributions.to_str())
+                .join("editable/example")
+        );
+        assert_eq!(
+            shard.lock_path,
+            lock_root
+                .path()
+                .join(CacheBucket::SourceDistributions.to_str())
+                .join("editable/example")
+        );
     }
 
     #[test]

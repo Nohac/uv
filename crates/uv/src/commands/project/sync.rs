@@ -792,19 +792,33 @@ pub(crate) async fn do_sync(
     // If necessary, convert editable to non-editable distributions.
     let resolution = apply_editable_mode(resolution, editable);
 
+    crate::remote_cache::prepare_resolution(&resolution, index_locations, index_strategy).await?;
+
     // Constrain any build requirements marked as `match-runtime = true`.
     let extra_build_requires = extra_build_requires.match_runtime(&resolution)?;
 
     // Populate credentials from the target.
     store_credentials_from_target(target, &client_builder)?;
 
+    let client_cache_dir = crate::remote_cache::venv_client_cache_dir(venv.root());
+    let cache_layout =
+        crate::remote_cache::SyncCacheLayout::from_server_cache(cache, &client_cache_dir).await?;
+
     // Initialize the registry client.
-    let client = RegistryClientBuilder::new(client_builder, cache.clone())
-        .index_locations(index_locations.clone())
-        .index_strategy(index_strategy)
-        .markers(venv.interpreter().markers())
-        .platform(venv.interpreter().platform())
-        .build()?;
+    let client =
+        RegistryClientBuilder::new(client_builder.clone(), cache_layout.server_cache().clone())
+            .index_locations(index_locations.clone())
+            .index_strategy(index_strategy)
+            .markers(venv.interpreter().markers())
+            .platform(venv.interpreter().platform())
+            .build()?;
+    let build_client =
+        RegistryClientBuilder::new(client_builder, cache_layout.client_cache().clone())
+            .index_locations(index_locations.clone())
+            .index_strategy(index_strategy)
+            .markers(venv.interpreter().markers())
+            .platform(venv.interpreter().platform())
+            .build()?;
 
     // Determine whether to enable build isolation.
     let build_isolation = match build_isolation {
@@ -827,7 +841,11 @@ pub(crate) async fn do_sync(
 
     // Resolve the flat indexes from `--find-links`.
     let flat_index = {
-        let client = FlatIndexClient::new(client.cached_client(), client.connectivity(), cache);
+        let client = FlatIndexClient::new(
+            build_client.cached_client(),
+            build_client.connectivity(),
+            cache_layout.client_cache(),
+        );
         let entries = client
             .fetch_all(index_locations.flat_indexes().map(Index::url))
             .await?;
@@ -836,8 +854,8 @@ pub(crate) async fn do_sync(
 
     // Create a build dispatch.
     let build_dispatch = BuildDispatch::new(
-        &client,
-        cache,
+        &build_client,
+        cache_layout.client_cache(),
         &build_constraints,
         venv.interpreter(),
         index_locations,

@@ -889,6 +889,9 @@ pub enum CacheCommand {
     /// Clear the cache, removing all entries or those linked to specific packages.
     #[command(alias = "clear")]
     Clean(CleanArgs),
+    /// Run the remote cache coordinator.
+    #[command(hide = true)]
+    RemoteCoordinator(RemoteCoordinatorArgs),
     /// Prune all unreachable objects from the cache.
     Prune(PruneArgs),
     /// Show the cache directory.
@@ -925,6 +928,13 @@ pub struct CleanArgs {
     /// `--force` is used, `uv cache clean` will proceed without taking a lock.
     #[arg(long)]
     pub force: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct RemoteCoordinatorArgs {
+    /// The host and port to bind the coordinator to.
+    #[arg(long, default_value = "127.0.0.1:38479")]
+    pub bind: String,
 }
 
 #[derive(Args, Debug)]

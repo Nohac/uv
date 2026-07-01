@@ -68,6 +68,10 @@ impl EnvVars {
     #[attr_added_in("0.0.5")]
     pub const UV_CACHE_DIR: &'static str = "UV_CACHE_DIR";
 
+    /// The URL of a remote cache coordinator.
+    #[attr_hidden]
+    pub const UV_REMOTE_CACHE_SERVER: &'static str = "UV_REMOTE_CACHE_SERVER";
+
     /// The directory for storage of credentials when using a plain text backend.
     #[attr_added_in("0.8.15")]
     pub const UV_CREDENTIALS_DIR: &'static str = "UV_CREDENTIALS_DIR";

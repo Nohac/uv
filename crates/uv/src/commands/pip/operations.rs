@@ -32,7 +32,7 @@ use uv_pep440::Version;
 use uv_pep508::{MarkerEnvironment, RequirementOrigin, VerbatimUrl};
 use uv_platform_tags::Tags;
 use uv_preview::Preview;
-use uv_pypi_types::{Conflicts, ResolverMarkerEnvironment};
+use uv_pypi_types::{Conflicts, ParsedUrl, ResolverMarkerEnvironment};
 use uv_python::managed::{ManagedPythonInstallation, PythonMinorVersionLink};
 use uv_python::{PythonEnvironment, PythonInstallation};
 use uv_requirements::{
@@ -838,22 +838,64 @@ async fn execute_plan(
     let mut installs = wheels.into_iter().chain(cached).collect::<Vec<_>>();
     if !installs.is_empty() {
         let start = std::time::Instant::now();
-        installs = uv_installer::Installer::new(venv, preview)
-            .with_link_mode(link_mode)
-            .with_cache(cache)
-            .with_installer_metadata(installer_metadata)
-            .with_reporter(Arc::new(
-                InstallReporter::from(printer).with_length(installs.len() as u64),
-            ))
-            // This technically can block the runtime, but we are on the main thread and
-            // have no other running tasks at this point, so this lets us avoid spawning a blocking
-            // task.
-            .install_blocking(installs)?;
-
+        let install_count = installs.len();
+        installs = if crate::remote_cache::is_enabled() && link_mode.is_symlink() {
+            let (local_installs, cache_installs): (Vec<_>, Vec<_>) =
+                installs.into_iter().partition(is_local_direct_url_dist);
+            let mut installs = Vec::with_capacity(local_installs.len() + cache_installs.len());
+            if !cache_installs.is_empty() {
+                installs.extend(
+                    uv_installer::Installer::new(venv, preview)
+                        .with_link_mode(link_mode)
+                        .with_cache(cache)
+                        .with_installer_metadata(installer_metadata)
+                        .with_reporter(Arc::new(
+                            InstallReporter::from(printer).with_length(cache_installs.len() as u64),
+                        ))
+                        // This technically can block the runtime, but we are on the main thread and
+                        // have no other running tasks at this point, so this lets us avoid spawning a
+                        // blocking task.
+                        .install_blocking(cache_installs)?,
+                );
+            }
+            if !local_installs.is_empty() {
+                installs.extend(
+                    uv_installer::Installer::new(venv, preview)
+                        .with_link_mode(LinkMode::Copy)
+                        .with_cache(cache)
+                        .with_installer_metadata(installer_metadata)
+                        .with_reporter(Arc::new(
+                            InstallReporter::from(printer).with_length(local_installs.len() as u64),
+                        ))
+                        .install_blocking(local_installs)?,
+                );
+            }
+            installs
+        } else {
+            uv_installer::Installer::new(venv, preview)
+                .with_link_mode(link_mode)
+                .with_cache(cache)
+                .with_installer_metadata(installer_metadata)
+                .with_reporter(Arc::new(
+                    InstallReporter::from(printer).with_length(installs.len() as u64),
+                ))
+                // This technically can block the runtime, but we are on the main thread and
+                // have no other running tasks at this point, so this lets us avoid spawning a blocking
+                // task.
+                .install_blocking(installs)?
+        };
         logger.on_install(installs.len(), start, printer, DryRun::Disabled)?;
+        debug_assert_eq!(installs.len(), install_count);
     }
 
     Ok((installs, uninstalls))
+}
+
+fn is_local_direct_url_dist(dist: &CachedDist) -> bool {
+    matches!(
+        dist.parsed_url(),
+        Some(ParsedUrl::Path(_) | ParsedUrl::Directory(_))
+    )
 }
 
 /// Display a message about the interpreter that was selected for the operation.
