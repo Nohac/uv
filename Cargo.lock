@@ -6674,6 +6674,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "uv-index-proxy"
+version = "0.0.59"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "fs-err",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
 name = "uv-install-wheel"
 version = "0.0.59"
 dependencies = [

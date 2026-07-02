@@ -37,6 +37,7 @@ use uv_static::EnvVars;
 use uv_version::version;
 use uv_warnings::warn_user_once;
 
+use crate::index_proxy::IndexProxyMiddleware;
 use crate::linehaul::LineHaul;
 use crate::middleware::OfflineMiddleware;
 use crate::tls::{Certificates, read_identity};
@@ -658,6 +659,10 @@ impl<'a> BaseClientBuilder<'a> {
                     AuthIntegration::NoAuthMiddleware => {
                         // The downstream code uses custom auth logic.
                     }
+                }
+
+                if let Some(index_proxy_middleware) = IndexProxyMiddleware::from_env() {
+                    client = client.with(index_proxy_middleware);
                 }
 
                 client.build()

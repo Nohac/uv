@@ -20,6 +20,7 @@ mod error;
 mod flat_index;
 mod html;
 mod httpcache;
+mod index_proxy;
 mod linehaul;
 mod middleware;
 mod registry_client;

@@ -53,6 +53,10 @@ impl EnvVars {
     #[attr_added_in("0.1.3")]
     pub const UV_EXTRA_INDEX_URL: &'static str = "UV_EXTRA_INDEX_URL";
 
+    /// The URL of an index proxy that resolves registry and artifact requests to cached URLs.
+    #[attr_hidden]
+    pub const UV_INDEX_PROXY_URL: &'static str = "UV_INDEX_PROXY_URL";
+
     /// Equivalent to the `--find-links` command-line argument. If set, uv will use this
     /// comma-separated list of additional locations to search for packages.
     #[attr_added_in("0.4.19")]
