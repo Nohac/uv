@@ -40,6 +40,8 @@ uv-types = { workspace = true }
 uv-warnings = { workspace = true }
 
 anyhow = { workspace = true }
+# HACK(POC): unsafe scoped-spawn experiment, not meant to be merged.
+async-scoped = { version = "0.9.0", features = ["use-tokio"] }
 async-channel = { workspace = true }
 fs-err = { workspace = true }
 futures = { workspace = true }

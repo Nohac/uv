@@ -1,7 +1,10 @@
 use std::cmp::Reverse;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 
-use futures::{FutureExt, Stream, TryFutureExt, TryStreamExt, stream::FuturesUnordered};
+use futures::{FutureExt, TryFutureExt};
 use tracing::{debug, instrument};
 
 use uv_cache::Cache;
@@ -61,29 +64,15 @@ impl<'a, Context: BuildContext> Preparer<'a, Context> {
         }
     }
 
-    /// Fetch, build, and unzip the distributions in parallel.
-    fn prepare_stream<'stream>(
-        &'stream self,
-        distributions: Vec<Arc<Dist>>,
-        in_flight: &'stream InFlight,
-        resolution: &'stream Resolution,
-    ) -> impl Stream<Item = Result<CachedDist, Error>> + 'stream {
-        distributions
-            .into_iter()
-            .map(async |dist| {
-                let wheel = self
-                    .get_wheel((*dist).clone(), in_flight, resolution)
-                    .boxed_local()
-                    .await?;
-                if let Some(reporter) = self.reporter.as_ref() {
-                    reporter.on_progress(&wheel);
-                }
-                Ok::<CachedDist, Error>(wheel)
-            })
-            .collect::<FuturesUnordered<_>>()
-    }
-
     /// Download, build, and unzip a set of distributions.
+    ///
+    /// HACK(POC): not meant to be merged. Uses `async-scoped`'s unsafe scoped-spawn to force
+    /// each `get_wheel` future onto a real OS thread on the (also-hacked-to-)`multi_thread`
+    /// runtime, bypassing both the `&self`/`&InFlight`/`&Resolution` borrows and the missing
+    /// `Send` bound that `tokio::spawn` would otherwise reject. See `AssertSend` below. Whether
+    /// `get_wheel`'s internals (HTTP client, hasher, zip reader, build backends) are actually
+    /// safe to move across threads has not been audited — that's the whole point of the
+    /// experiment.
     #[instrument(skip_all, fields(total = distributions.len()))]
     pub async fn prepare(
         &self,
@@ -95,10 +84,26 @@ impl<'a, Context: BuildContext> Preparer<'a, Context> {
         distributions
             .sort_unstable_by_key(|distribution| Reverse(distribution.size().unwrap_or(u64::MAX)));
 
-        let wheels = self
-            .prepare_stream(distributions, in_flight, resolution)
-            .try_collect()
-            .await?;
+        let (_, results) = unsafe {
+            async_scoped::TokioScope::scope_and_collect(|scope| {
+                for dist in &distributions {
+                    let fut = self.get_wheel((**dist).clone(), in_flight, resolution);
+                    scope.spawn(AssertSend(fut));
+                }
+            })
+        }
+        .await;
+
+        let mut wheels = Vec::with_capacity(results.len());
+        for result in results {
+            // HACK(POC): `JoinError` only occurs on panic/cancellation; not worth a real error
+            // variant for a throwaway benchmark.
+            let wheel = result.expect("scoped download task panicked")?;
+            if let Some(reporter) = self.reporter.as_ref() {
+                reporter.on_progress(&wheel);
+            }
+            wheels.push(wheel);
+        }
 
         if let Some(reporter) = self.reporter.as_ref() {
             reporter.on_complete();
@@ -201,6 +206,26 @@ impl<'a, Context: BuildContext> Preparer<'a, Context> {
                 }
             }
         }
+    }
+}
+
+/// HACK(POC): not meant to be merged. Forces the wrapped future to be treated as `Send`,
+/// regardless of whether it actually is. Sound only if nothing it captures is genuinely
+/// thread-affine (e.g. `Rc`/`RefCell` aliased elsewhere) — not audited here; this exists purely
+/// to get a number out of `async-scoped::Scope::spawn`, which requires `Send` even though it
+/// otherwise relaxes the `'static` bound.
+struct AssertSend<F>(F);
+
+// SAFETY: not actually established — see the doc comment above.
+unsafe impl<F> Send for AssertSend<F> {}
+
+impl<F: Future> Future for AssertSend<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        // SAFETY: `AssertSend` is a transparent, non-`Unpin`-altering wrapper around `F`;
+        // projecting the pin to the inner field is standard pin-projection practice.
+        unsafe { self.map_unchecked_mut(|assert_send| &mut assert_send.0) }.poll(cx)
     }
 }
 

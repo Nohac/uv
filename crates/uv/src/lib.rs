@@ -2992,7 +2992,9 @@ where
     // See `min_stack_size` doc comment about `main2`
     let min_stack_size = min_stack_size();
     let main2 = move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        // HACK(POC): multi_thread runtime, to try spawning downloads onto real OS threads.
+        // Not meant to be merged: see the matching HACK(POC) markers in uv-installer/uv-resolver.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_stack_size(min_stack_size)
             .build()
