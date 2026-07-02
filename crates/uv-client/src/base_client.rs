@@ -37,7 +37,7 @@ use uv_static::EnvVars;
 use uv_version::version;
 use uv_warnings::warn_user_once;
 
-use crate::index_proxy::IndexProxyMiddleware;
+use crate::index_cache::IndexCacheMiddleware;
 use crate::linehaul::LineHaul;
 use crate::middleware::OfflineMiddleware;
 use crate::tls::{Certificates, read_identity};
@@ -661,8 +661,11 @@ impl<'a> BaseClientBuilder<'a> {
                     }
                 }
 
-                if let Some(index_proxy_middleware) = IndexProxyMiddleware::from_env() {
-                    client = client.with(index_proxy_middleware);
+                // Added last (i.e., innermost, closest to the actual send) so that it observes
+                // the request with credentials already attached by the authentication
+                // middleware above, which it needs to fetch from private indexes on our behalf.
+                if let Some(index_cache_middleware) = IndexCacheMiddleware::from_env() {
+                    client = client.with(index_cache_middleware);
                 }
 
                 client.build()

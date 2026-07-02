@@ -17,6 +17,7 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use reqwest::RequestBuilder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
@@ -134,6 +135,11 @@ async fn route(
         {
             serve_cache(request, state).await
         }
+        (method, path)
+            if matches!(*method, Method::GET | Method::HEAD) && path.starts_with("/error/") =>
+        {
+            serve_error(&request)
+        }
         _ => Ok(response(StatusCode::NOT_FOUND, "not found")),
     }
 }
@@ -154,13 +160,29 @@ async fn resolve(
     let cache_path = state.cache_dir.join(&key);
     let metadata_path = cache_metadata_path(&cache_path);
 
-    if !cache_path.is_file() || !metadata_path.is_file() {
-        fetch_to_cache(&state, &request, &cache_path).await?;
-    } else {
+    // A cache hit means we already have the *content*, but not that this particular caller is
+    // authorized for it — the credentials that warmed the cache may belong to someone else
+    // entirely. Re-check the caller's credentials against the origin on every request, hit or
+    // miss, so access is never granted just because somebody else fetched this URL first.
+    let status = if cache_path.is_file() && metadata_path.is_file() {
         debug!("Cache hit for {}", request.url);
-    }
+        revalidate(&state, &request).await?
+    } else {
+        fetch_to_cache(&state, &request, &cache_path).await?
+    };
 
-    let url = state.base_url.join(&format!("cache/{key}"))?;
+    // Resolving always succeeds, even when the origin denied the request: nothing is cached for
+    // a failed fetch/revalidation (an authorization failure is specific to the caller's
+    // credentials, not a property of the URL, so caching it would incorrectly deny a different,
+    // properly-authorized caller later), but we still hand back a URL. When uv fetches it, that
+    // fetch reports the origin's real status, so uv's ordinary handling of that status (e.g.
+    // retrying with different credentials on a 401) runs exactly as it would for a direct,
+    // uncached request — no special-casing of the resolve call itself is needed on uv's side.
+    let url = if status.is_success() {
+        state.base_url.join(&format!("cache/{key}"))?
+    } else {
+        state.base_url.join(&format!("error/{}", status.as_u16()))?
+    };
     let body = serde_json::to_vec(&ResolveResponse { url })?;
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -168,7 +190,43 @@ async fn resolve(
         .body(full(body))?)
 }
 
-async fn fetch_to_cache(state: &State, request: &ResolveRequest, cache_path: &Path) -> Result<()> {
+/// Builds a request for `request.url`, forwarding the caller's headers except `Host` (specific
+/// to their original request) and `Range` (specific to which bytes they want of the artifact
+/// itself, not relevant to fetching or revalidating it here).
+fn forwarded_request(state: &State, request: &ResolveRequest, method: Method) -> RequestBuilder {
+    let mut builder = state.client.request(method, request.url.clone());
+    for header in &request.headers {
+        if header.name.eq_ignore_ascii_case(HOST.as_str())
+            || header.name.eq_ignore_ascii_case(RANGE.as_str())
+        {
+            continue;
+        }
+        builder = builder.header(&header.name, &header.value);
+    }
+    builder
+}
+
+/// Checks whether the caller is still authorized for an already-cached URL.
+///
+/// A `HEAD` request is the cheapest way to ask the origin "would you serve this to me right
+/// now", but it isn't universally well-supported; an origin that rejects `HEAD` outright would
+/// make its cached content permanently unservable through this check. A production
+/// implementation may need a fallback (e.g. a one-byte ranged `GET`) for such origins.
+async fn revalidate(state: &State, request: &ResolveRequest) -> Result<StatusCode> {
+    let response = forwarded_request(state, request, Method::HEAD)
+        .send()
+        .await
+        .with_context(|| format!("Failed to revalidate `{}`", request.url))?;
+    let status = response.status();
+    debug!("Revalidated {} (status: {status})", request.url);
+    Ok(status)
+}
+
+async fn fetch_to_cache(
+    state: &State,
+    request: &ResolveRequest,
+    cache_path: &Path,
+) -> Result<StatusCode> {
     debug!(
         "Fetching {} (authorization: {})",
         request.url,
@@ -178,21 +236,17 @@ async fn fetch_to_cache(state: &State, request: &ResolveRequest, cache_path: &Pa
             .any(|header| header.name.eq_ignore_ascii_case(AUTHORIZATION.as_str()))
     );
 
-    let mut builder = state.client.get(request.url.clone());
-    for header in &request.headers {
-        if header.name.eq_ignore_ascii_case(HOST.as_str())
-            || header.name.eq_ignore_ascii_case(RANGE.as_str())
-        {
-            continue;
-        }
-        builder = builder.header(&header.name, &header.value);
-    }
-
-    let response = builder
+    let response = forwarded_request(state, request, Method::GET)
         .send()
         .await
         .with_context(|| format!("Failed to fetch `{}`", request.url))?;
     let status = response.status();
+
+    if !status.is_success() {
+        // Don't persist a failed fetch to the shared cache; see the note in `resolve` above.
+        return Ok(status);
+    }
+
     let headers = cached_headers(response.headers());
     let bytes = response
         .bytes()
@@ -221,7 +275,29 @@ async fn fetch_to_cache(state: &State, request: &ResolveRequest, cache_path: &Pa
         .await
         .with_context(|| format!("Failed to move `{}` into place", metadata_path.display()))?;
 
-    Ok(())
+    Ok(status)
+}
+
+/// Reports back the status a resolve call determined the origin returned, so uv sees it as the
+/// outcome of an ordinary fetch. See the comment in `resolve`.
+fn serve_error(request: &Request<Incoming>) -> Result<Response<BoxBody<Bytes, Infallible>>> {
+    let code = request
+        .uri()
+        .path()
+        .strip_prefix("/error/")
+        .context("Missing error code")?;
+    let status = code
+        .parse::<u16>()
+        .ok()
+        .and_then(|code| StatusCode::from_u16(code).ok())
+        .context("Invalid error code")?;
+
+    let body = if *request.method() == Method::HEAD {
+        Bytes::new()
+    } else {
+        Bytes::from_static(b"The index cache's live authorization check denied this request.")
+    };
+    Ok(Response::builder().status(status).body(full(body))?)
 }
 
 async fn serve_cache(
